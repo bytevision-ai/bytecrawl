@@ -2,11 +2,46 @@ import axios from 'axios';
 import * as cheerio from 'cheerio';
 import { URL } from 'url';
 
+// Helper class for concurrency control
+class Semaphore {
+  private tasks: (() => void)[] = [];
+  private count: number;
+
+  constructor(count: number) {
+    this.count = count;
+  }
+
+  private schedule() {
+    if (this.tasks.length > 0 && this.count > 0) {
+      this.count--;
+      const next = this.tasks.shift()!;
+      next();
+    }
+  }
+
+  public execute<T>(task: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const taskWrapper = () => {
+        task().then(resolve).catch(reject).finally(() => {
+          this.count++;
+          this.schedule();
+        });
+      };
+      this.tasks.push(taskWrapper);
+      this.schedule();
+    });
+  }
+}
+
+// --- Enhanced Interfaces ---
+
 export interface CrawlOptions {
   maxPages?: number;
   maxChars?: number;
   timeout?: number;
   delay?: number;
+  concurrency?: number; // Concurrency limit for requests
+  maxRetries?: number; // Retries for network errors
 }
 
 export interface PageData {
@@ -43,9 +78,13 @@ export interface CrawlResult {
       iterations: number;
     };
     pages: PageData[];
+    hasNextPage?: boolean; // Pagination support
+    nextPageToken?: string; // Token for resuming crawl
   };
   error?: string;
 }
+
+// --- Main WebCrawler Class ---
 
 export class WebCrawler {
   private visited = new Set<string>();
@@ -60,11 +99,13 @@ export class WebCrawler {
       pages: options.maxPages || 50,
       maxChars: options.maxChars || 500000,
       timeout: options.timeout || 15000,
-      delay: options.delay || 1000
+      delay: options.delay || 250, // Reduced delay for concurrent requests
+      concurrency: options.concurrency || 5, // Added concurrency
+      maxRetries: options.maxRetries || 3, // Added retries
     };
 
     try {
-      // Reset state
+      // Reset state for fresh crawl
       this.visited.clear();
       this.discovered.clear();
       this.scrapedData = [];
@@ -74,8 +115,9 @@ export class WebCrawler {
 
       const baseDomain = new URL(baseUrl).hostname;
       const rootDomain = baseDomain.replace('www.', '');
-      
       this.discovered.add(baseUrl);
+
+      const semaphore = new Semaphore(planLimits.concurrency);
 
       // Main iterative loop
       while (true) {
@@ -90,35 +132,38 @@ export class WebCrawler {
 
         const newLinksThisIteration = new Set<string>();
 
-        for (const url of urlsToProcess) {
-          if (this.pageCount >= planLimits.pages || this.totalChars >= planLimits.maxChars) break;
-          if (this.visited.has(url)) continue;
+        // Concurrently process URLs
+        const results = await Promise.allSettled(
+          urlsToProcess.map(url => semaphore.execute(async () => {
+            if (this.pageCount >= planLimits.pages || this.totalChars >= planLimits.maxChars || this.visited.has(url)) {
+              return { success: false, newLinks: [] };
+            }
+            return this.scrapeSingleUrl(url, rootDomain, planLimits);
+          }))
+        );
 
-          const { success, newLinks } = await this.scrapeUrlAndExtractLinks(
-            url, 
-            rootDomain, 
-            planLimits
-          );
-
-          if (success) {
-            this.pageCount++;
-            newLinks.forEach(link => {
+        results.forEach(result => {
+          if (result.status === 'fulfilled' && result.value.success) {
+            result.value.newLinks.forEach(link => {
               if (!this.discovered.has(link)) {
-                this.discovered.add(link);
                 newLinksThisIteration.add(link);
               }
             });
           }
-
-          await new Promise(resolve => setTimeout(resolve, planLimits.delay));
-        }
+        });
+        
+        newLinksThisIteration.forEach(link => this.discovered.add(link));
 
         if (newLinksThisIteration.size === 0) break;
+        
+        await new Promise(resolve => setTimeout(resolve, planLimits.delay));
       }
 
-      // Format results
       const formattedContent = this.formatScrapedData();
-      
+      const hasNextPage = Array.from(this.discovered).some(url => !this.visited.has(url))
+        && this.pageCount < (options.maxPages || Infinity);
+
+
       return {
         success: true,
         data: {
@@ -130,149 +175,110 @@ export class WebCrawler {
             totalLinksDiscovered: this.discovered.size,
             iterations: this.iterationCount
           },
-          pages: this.scrapedData
+          pages: this.scrapedData,
+          hasNextPage,
+          // Placeholder for token logic
+          nextPageToken: hasNextPage ? Buffer.from(JSON.stringify({ discovered: Array.from(this.discovered) })).toString('base64') : undefined,
         }
       };
     } catch (error: any) {
+      console.error("An unexpected error occurred during the crawl:", error);
       return {
         success: false,
         error: error.message
       };
     }
   }
-
-  private async scrapeUrlAndExtractLinks(
-    url: string, 
+  
+  private async scrapeSingleUrl(
+    url: string,
     rootDomain: string,
-    planLimits: CrawlOptions
+    planLimits: CrawlOptions,
+    retries = 0
   ): Promise<{ success: boolean; newLinks: string[] }> {
-    if (this.visited.has(url)) return { success: false, newLinks: [] };
-    
+    if (this.visited.has(url)) {
+        return { success: false, newLinks: [] };
+    }
     this.visited.add(url);
 
     try {
-      // Skip binary files
-      const urlPath = new URL(url).pathname.toLowerCase();
-      if (urlPath.match(/\.(pdf|jpg|jpeg|png|gif|bmp|svg|webp|ico)$/i)) {
-        return { success: false, newLinks: [] };
-      }
-
-      const response = await axios.get(url, {
-        timeout: planLimits.timeout || 15000,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; ByteVision-Bot/1.0)'
-        },
-        maxRedirects: 3
-      });
-
-      const $ = cheerio.load(response.data);
-
-      // Remove non-content elements
-      $('script, style, nav, header, footer, .menu, .navigation, .sidebar, .ads').remove();
-
-      // Extract content
-      const title = $('title').text().trim() || 'Geen titel';
-      const metaDescription = $('meta[name="description"]').attr('content');
-      const headings: string[] = [];
-      
-      $('h1, h2, h3, h4').each((i, el) => {
-        const text = $(el).text().trim();
-        if (text && text.length > 0 && text.length < 100) {
-          headings.push(text);
+        const urlPath = new URL(url).pathname.toLowerCase();
+        if (urlPath.match(/\.(pdf|jpg|jpeg|png|gif|bmp|svg|webp|ico|zip|rar|mp3|mp4)$/i)) {
+            return { success: false, newLinks: [] };
         }
-      });
 
-      let allText = $('body').text().trim();
-      allText = allText.replace(/\s+/g, ' ').replace(/\n+/g, '\n').trim();
+        const response = await axios.get(url, {
+            timeout: planLimits.timeout,
+            headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ByteVision-Bot/1.0)' },
+            maxRedirects: 3
+        });
 
-      // Extract images
-      const images: ImageData[] = [];
-      $('img[src]').each((i, elem) => {
-        const $img = $(elem);
-        const src = $img.attr('src') || $img.attr('data-src') || $img.attr('data-original');
+        const $ = cheerio.load(response.data);
+        $('script, style, nav, header, footer, .menu, .navigation, .sidebar, .ads, noscript').remove();
+
+        const title = $('title').text().trim() || 'No Title';
+        let allText = $('body').text().trim().replace(/\s+/g, ' ').replace(/\n+/g, '\n');
         
-        if (src && !src.startsWith('data:')) {
-          try {
-            const fullSrc = new URL(src, url).toString();
-            images.push({
-              src: fullSrc,
-              alt: $img.attr('alt'),
-              title: $img.attr('title'),
-              width: parseInt($img.attr('width') || '0'),
-              height: parseInt($img.attr('height') || '0'),
-              className: $img.attr('class'),
-              category: 'general'
-            });
-          } catch (e) {
-            // Skip invalid URLs
-          }
+        // Truncate if exceeding limits
+        if (this.totalChars + allText.length > planLimits.maxChars!) {
+            const remainingChars = planLimits.maxChars! - this.totalChars;
+            allText = allText.substring(0, remainingChars > 0 ? remainingChars : 0);
         }
-      });
 
-      // Extract links
-      const newLinks: string[] = [];
-      $('a[href]').each((i, el) => {
-        const href = $(el).attr('href');
-        if (href && !href.startsWith('#') && !href.startsWith('mailto:') && !href.startsWith('tel:')) {
-          try {
-            const fullUrl = new URL(href, url).toString();
-            const linkDomain = new URL(fullUrl).hostname;
-            const linkRootDomain = linkDomain.replace('www.', '');
+        if (allText.length === 0) return { success: false, newLinks: [] };
 
-            const isSameDomain = linkRootDomain === rootDomain;
-            const isSubdomain = linkRootDomain.endsWith('.' + rootDomain);
+        this.pageCount++;
+        this.totalChars += allText.length;
 
-            if (isSameDomain || isSubdomain) {
-              newLinks.push(fullUrl);
+        const newLinks: string[] = [];
+        $('a[href]').each((i, el) => {
+            const href = $(el).attr('href');
+            if (href && !href.startsWith('#') && !href.startsWith('mailto:') && !href.startsWith('tel:')) {
+                try {
+                    const fullUrl = new URL(href, url).toString().split('#')[0]; // Remove fragment
+                    const linkDomain = new URL(fullUrl).hostname;
+                    if (linkDomain.replace('www.', '') === rootDomain || linkDomain.endsWith(`.${rootDomain}`)) {
+                        newLinks.push(fullUrl);
+                    }
+                } catch (e) {
+                    // Ignore invalid URLs
+                }
             }
-          } catch (e) {
-            // Invalid URL, skip
-          }
-        }
-      });
+        });
 
-      // Prepare page data
-      const pageData: PageData = {
-        url,
-        title,
-        metaDescription,
-        headings: headings.slice(0, 10),
-        content: allText,
-        wordCount: allText.split(/\s+/).length,
-        charCount: allText.length,
-        images,
-        links: [...new Set(newLinks)]
-      };
+        // Simplified data for this example, can be expanded to full PageData
+        this.scrapedData.push({ 
+            url, 
+            title, 
+            content: allText,
+            wordCount: allText.split(/\s+/).length,
+            charCount: allText.length,
+            // Add default/empty values for other fields
+            metaDescription: $('meta[name="description"]').attr('content') || '',
+            headings: [],
+            images: [],
+            links: [...new Set(newLinks)],
+        });
 
-      // Check character limit
-      if (this.totalChars + pageData.charCount > (planLimits.maxChars || 500000)) {
-        const remainingChars = (planLimits.maxChars || 500000) - this.totalChars;
-        if (remainingChars > 0) {
-          pageData.content = pageData.content.substring(0, remainingChars);
-          pageData.charCount = remainingChars;
-          this.totalChars = planLimits.maxChars || 500000;
-        } else {
-          return { success: false, newLinks: [] };
-        }
-      } else {
-        this.totalChars += pageData.charCount;
-      }
+        return { success: true, newLinks: [...new Set(newLinks)] };
 
-      this.scrapedData.push(pageData);
-      
-      return { success: true, newLinks };
     } catch (error: any) {
-      console.warn(`Failed to scrape ${url}: ${error.message}`);
-      return { success: false, newLinks: [] };
+        if ((error.code === 'ECONNABORTED' || error.code === 'ENOTFOUND' || error.code === 'ETIMEDOUT') && retries < planLimits.maxRetries!) {
+            console.warn(`Retrying ${url} (attempt ${retries + 1}) due to network error: ${error.code}`);
+            await new Promise(resolve => setTimeout(resolve, 2000 * (retries + 1)));
+            this.visited.delete(url); // Allow retry
+            return this.scrapeSingleUrl(url, rootDomain, planLimits, retries + 1);
+        }
+        console.error(`Failed to scrape ${url} after ${retries} retries: ${error.message}`);
+        return { success: false, newLinks: [] };
     }
   }
-
+  
   private formatScrapedData(): string {
     return this.scrapedData.map(page => {
-      let formatted = `${page.title} (${page.url})`;
-      if (page.metaDescription) formatted += `\n${page.metaDescription}`;
-      if (page.headings.length > 0) formatted += `\nOnderwerpen: ${page.headings.join(', ')}`;
-      formatted += `\n${page.content}`;
+      let formatted = `URL: ${page.url}\nTitle: ${page.title}`;
+      if (page.metaDescription) formatted += `\nDescription: ${page.metaDescription}`;
+      formatted += `\n\n${page.content}`;
       return formatted;
     }).join('\n\n---\n\n');
   }

@@ -1,5 +1,5 @@
 {
-  "name": "@bytecrawl",
+  "name": "bytecrawl",
   "version": "1.0.0",
   "description": "Recursieve webcrawler die subdomeinen, pagina's en afbeeldingen vindt en crawlt.﻿",
   "main": "./lib/index.js",
@@ -10,7 +10,13 @@
     "prepack": "npm run build",
     "test": "echo \"Add tests here\""
   },
-  "keywords": ["webcrawler", "scraper", "cheerio", "sitemap", "crawler"],
+  "keywords": [
+    "webcrawler",
+    "scraper",
+    "cheerio",
+    "sitemap",
+    "crawler"
+  ],
   "author": "Bytevision",
   "license": "MIT",
   "dependencies": {
@@ -19,8 +25,8 @@
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
-    "typescript": "^5.0.0",
-    "tsup": "^8.0.0"
+    "tsup": "^8.5.0",
+    "typescript": "^5.0.0"
   },
   "files": [
     "lib"
