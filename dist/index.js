@@ -37,6 +37,31 @@ module.exports = __toCommonJS(index_exports);
 var import_axios = __toESM(require("axios"));
 var cheerio = __toESM(require("cheerio"));
 var import_url = require("url");
+var Semaphore = class {
+  constructor(count) {
+    this.tasks = [];
+    this.count = count;
+  }
+  schedule() {
+    if (this.tasks.length > 0 && this.count > 0) {
+      this.count--;
+      const next = this.tasks.shift();
+      next();
+    }
+  }
+  execute(task) {
+    return new Promise((resolve, reject) => {
+      const taskWrapper = () => {
+        task().then(resolve).catch(reject).finally(() => {
+          this.count++;
+          this.schedule();
+        });
+      };
+      this.tasks.push(taskWrapper);
+      this.schedule();
+    });
+  }
+};
 var WebCrawler = class {
   constructor() {
     this.visited = /* @__PURE__ */ new Set();
@@ -51,7 +76,12 @@ var WebCrawler = class {
       pages: options.maxPages || 50,
       maxChars: options.maxChars || 5e5,
       timeout: options.timeout || 15e3,
-      delay: options.delay || 1e3
+      delay: options.delay || 250,
+      // Reduced delay for concurrent requests
+      concurrency: options.concurrency || 5,
+      // Added concurrency
+      maxRetries: options.maxRetries || 3
+      // Added retries
     };
     try {
       this.visited.clear();
@@ -63,6 +93,7 @@ var WebCrawler = class {
       const baseDomain = new import_url.URL(baseUrl).hostname;
       const rootDomain = baseDomain.replace("www.", "");
       this.discovered.add(baseUrl);
+      const semaphore = new Semaphore(planLimits.concurrency);
       while (true) {
         this.iterationCount++;
         const urlsToProcess = Array.from(this.discovered).filter(
@@ -71,28 +102,29 @@ var WebCrawler = class {
         if (urlsToProcess.length === 0) break;
         if (this.pageCount >= planLimits.pages || this.totalChars >= planLimits.maxChars) break;
         const newLinksThisIteration = /* @__PURE__ */ new Set();
-        for (const url of urlsToProcess) {
-          if (this.pageCount >= planLimits.pages || this.totalChars >= planLimits.maxChars) break;
-          if (this.visited.has(url)) continue;
-          const { success, newLinks } = await this.scrapeUrlAndExtractLinks(
-            url,
-            rootDomain,
-            planLimits
-          );
-          if (success) {
-            this.pageCount++;
-            newLinks.forEach((link) => {
+        const results = await Promise.allSettled(
+          urlsToProcess.map((url) => semaphore.execute(async () => {
+            if (this.pageCount >= planLimits.pages || this.totalChars >= planLimits.maxChars || this.visited.has(url)) {
+              return { success: false, newLinks: [] };
+            }
+            return this.scrapeSingleUrl(url, rootDomain, planLimits);
+          }))
+        );
+        results.forEach((result) => {
+          if (result.status === "fulfilled" && result.value.success) {
+            result.value.newLinks.forEach((link) => {
               if (!this.discovered.has(link)) {
-                this.discovered.add(link);
                 newLinksThisIteration.add(link);
               }
             });
           }
-          await new Promise((resolve) => setTimeout(resolve, planLimits.delay));
-        }
+        });
+        newLinksThisIteration.forEach((link) => this.discovered.add(link));
         if (newLinksThisIteration.size === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, planLimits.delay));
       }
       const formattedContent = this.formatScrapedData();
+      const hasNextPage = Array.from(this.discovered).some((url) => !this.visited.has(url)) && this.pageCount < (options.maxPages || Infinity);
       return {
         success: true,
         data: {
@@ -104,119 +136,92 @@ var WebCrawler = class {
             totalLinksDiscovered: this.discovered.size,
             iterations: this.iterationCount
           },
-          pages: this.scrapedData
+          pages: this.scrapedData,
+          hasNextPage,
+          // Placeholder for token logic
+          nextPageToken: hasNextPage ? Buffer.from(JSON.stringify({ discovered: Array.from(this.discovered) })).toString("base64") : void 0
         }
       };
     } catch (error) {
+      console.error("An unexpected error occurred during the crawl:", error);
       return {
         success: false,
         error: error.message
       };
     }
   }
-  async scrapeUrlAndExtractLinks(url, rootDomain, planLimits) {
-    if (this.visited.has(url)) return { success: false, newLinks: [] };
+  async scrapeSingleUrl(url, rootDomain, planLimits, retries = 0) {
+    if (this.visited.has(url)) {
+      return { success: false, newLinks: [] };
+    }
     this.visited.add(url);
     try {
       const urlPath = new import_url.URL(url).pathname.toLowerCase();
-      if (urlPath.match(/\.(pdf|jpg|jpeg|png|gif|bmp|svg|webp|ico)$/i)) {
+      if (urlPath.match(/\.(pdf|jpg|jpeg|png|gif|bmp|svg|webp|ico|zip|rar|mp3|mp4)$/i)) {
         return { success: false, newLinks: [] };
       }
       const response = await import_axios.default.get(url, {
-        timeout: planLimits.timeout || 15e3,
-        headers: {
-          "User-Agent": "Mozilla/5.0 (compatible; ByteVision-Bot/1.0)"
-        },
+        timeout: planLimits.timeout,
+        headers: { "User-Agent": "Mozilla/5.0 (compatible; ByteVision-Bot/1.0)" },
         maxRedirects: 3
       });
       const $ = cheerio.load(response.data);
-      $("script, style, nav, header, footer, .menu, .navigation, .sidebar, .ads").remove();
-      const title = $("title").text().trim() || "Geen titel";
-      const metaDescription = $('meta[name="description"]').attr("content");
-      const headings = [];
-      $("h1, h2, h3, h4").each((i, el) => {
-        const text = $(el).text().trim();
-        if (text && text.length > 0 && text.length < 100) {
-          headings.push(text);
-        }
-      });
-      let allText = $("body").text().trim();
-      allText = allText.replace(/\s+/g, " ").replace(/\n+/g, "\n").trim();
-      const images = [];
-      $("img[src]").each((i, elem) => {
-        const $img = $(elem);
-        const src = $img.attr("src") || $img.attr("data-src") || $img.attr("data-original");
-        if (src && !src.startsWith("data:")) {
-          try {
-            const fullSrc = new import_url.URL(src, url).toString();
-            images.push({
-              src: fullSrc,
-              alt: $img.attr("alt"),
-              title: $img.attr("title"),
-              width: parseInt($img.attr("width") || "0"),
-              height: parseInt($img.attr("height") || "0"),
-              className: $img.attr("class"),
-              category: "general"
-            });
-          } catch (e) {
-          }
-        }
-      });
+      $("script, style, nav, header, footer, .menu, .navigation, .sidebar, .ads, noscript").remove();
+      const title = $("title").text().trim() || "No Title";
+      let allText = $("body").text().trim().replace(/\s+/g, " ").replace(/\n+/g, "\n");
+      if (this.totalChars + allText.length > planLimits.maxChars) {
+        const remainingChars = planLimits.maxChars - this.totalChars;
+        allText = allText.substring(0, remainingChars > 0 ? remainingChars : 0);
+      }
+      if (allText.length === 0) return { success: false, newLinks: [] };
+      this.pageCount++;
+      this.totalChars += allText.length;
       const newLinks = [];
       $("a[href]").each((i, el) => {
         const href = $(el).attr("href");
         if (href && !href.startsWith("#") && !href.startsWith("mailto:") && !href.startsWith("tel:")) {
           try {
-            const fullUrl = new import_url.URL(href, url).toString();
+            const fullUrl = new import_url.URL(href, url).toString().split("#")[0];
             const linkDomain = new import_url.URL(fullUrl).hostname;
-            const linkRootDomain = linkDomain.replace("www.", "");
-            const isSameDomain = linkRootDomain === rootDomain;
-            const isSubdomain = linkRootDomain.endsWith("." + rootDomain);
-            if (isSameDomain || isSubdomain) {
+            if (linkDomain.replace("www.", "") === rootDomain || linkDomain.endsWith(`.${rootDomain}`)) {
               newLinks.push(fullUrl);
             }
           } catch (e) {
           }
         }
       });
-      const pageData = {
+      this.scrapedData.push({
         url,
         title,
-        metaDescription,
-        headings: headings.slice(0, 10),
         content: allText,
         wordCount: allText.split(/\s+/).length,
         charCount: allText.length,
-        images,
+        // Add default/empty values for other fields
+        metaDescription: $('meta[name="description"]').attr("content") || "",
+        headings: [],
+        images: [],
         links: [...new Set(newLinks)]
-      };
-      if (this.totalChars + pageData.charCount > (planLimits.maxChars || 5e5)) {
-        const remainingChars = (planLimits.maxChars || 5e5) - this.totalChars;
-        if (remainingChars > 0) {
-          pageData.content = pageData.content.substring(0, remainingChars);
-          pageData.charCount = remainingChars;
-          this.totalChars = planLimits.maxChars || 5e5;
-        } else {
-          return { success: false, newLinks: [] };
-        }
-      } else {
-        this.totalChars += pageData.charCount;
-      }
-      this.scrapedData.push(pageData);
-      return { success: true, newLinks };
+      });
+      return { success: true, newLinks: [...new Set(newLinks)] };
     } catch (error) {
-      console.warn(`Failed to scrape ${url}: ${error.message}`);
+      if ((error.code === "ECONNABORTED" || error.code === "ENOTFOUND" || error.code === "ETIMEDOUT") && retries < planLimits.maxRetries) {
+        console.warn(`Retrying ${url} (attempt ${retries + 1}) due to network error: ${error.code}`);
+        await new Promise((resolve) => setTimeout(resolve, 2e3 * (retries + 1)));
+        this.visited.delete(url);
+        return this.scrapeSingleUrl(url, rootDomain, planLimits, retries + 1);
+      }
+      console.error(`Failed to scrape ${url} after ${retries} retries: ${error.message}`);
       return { success: false, newLinks: [] };
     }
   }
   formatScrapedData() {
     return this.scrapedData.map((page) => {
-      let formatted = `${page.title} (${page.url})`;
+      let formatted = `URL: ${page.url}
+Title: ${page.title}`;
       if (page.metaDescription) formatted += `
-${page.metaDescription}`;
-      if (page.headings.length > 0) formatted += `
-Onderwerpen: ${page.headings.join(", ")}`;
+Description: ${page.metaDescription}`;
       formatted += `
+
 ${page.content}`;
       return formatted;
     }).join("\n\n---\n\n");

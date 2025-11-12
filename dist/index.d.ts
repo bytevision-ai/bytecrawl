@@ -3,6 +3,8 @@ interface CrawlOptions {
     maxChars?: number;
     timeout?: number;
     delay?: number;
+    concurrency?: number;
+    maxRetries?: number;
 }
 interface PageData {
     url: string;
@@ -36,6 +38,8 @@ interface CrawlResult {
             iterations: number;
         };
         pages: PageData[];
+        hasNextPage?: boolean;
+        nextPageToken?: string;
     };
     error?: string;
 }
@@ -47,7 +51,7 @@ declare class WebCrawler {
     private pageCount;
     private iterationCount;
     crawl(baseUrl: string, options?: CrawlOptions): Promise<CrawlResult>;
-    private scrapeUrlAndExtractLinks;
+    private scrapeSingleUrl;
     private formatScrapedData;
 }
 declare function crawlWebsite(url: string, options?: CrawlOptions): Promise<CrawlResult>;
